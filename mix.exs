@@ -3,7 +3,7 @@ defmodule Edifice.MixProject do
 
   @version "0.3.0"
   @source_url "https://github.com/blasphemetheus/edifice"
-  @nx_revision "171dcad658ae06f726aaacf785df2989eca047e0"
+  @nx_revision "ebe2b9fad5e4eba64004342ebf78607e057ffab8"
 
   def project do
     [
@@ -91,8 +91,12 @@ defmodule Edifice.MixProject do
       {:mix_audit, "~> 2.1", only: [:dev, :test], runtime: false},
       {:doctor, "~> 0.22.0", only: :dev, runtime: false},
       {:excoveralls, "~> 0.18", only: :test, runtime: false}
-    ]
+    ] ++ upstream_native_deps(upstream_nx?)
   end
+
+  # This EXLA revision uses the Fine 0.1 API; its own constraint also admits 0.2.
+  defp upstream_native_deps(true), do: [{:fine, "~> 0.1.6", optional: true, override: true}]
+  defp upstream_native_deps(false), do: []
 
   defp docs do
     [
