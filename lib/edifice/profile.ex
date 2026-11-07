@@ -1,7 +1,7 @@
 defmodule Edifice.Profile do
   # EXLA is optional; retain undefined-function checks when it is installed.
   unless Code.ensure_loaded?(EXLA) do
-    @compile {:no_warn_undefined, [EXLA.Client]}
+    @compile {:no_warn_undefined, [EXLA, EXLA.Client, EXLA.Executable]}
   end
 
   @moduledoc """
@@ -32,6 +32,91 @@ defmodule Edifice.Profile do
   """
 
   require Logger
+
+  @doc """
+  Measure a tensor function with its supplied arguments.
+
+  Compiles once with `cache: false`, outside the warm execution timer. Each
+  execution waits for every output tensor by reading at most one element;
+  timings include dispatch and these small host transfers. Inputs should already
+  be on the intended backend if input-transfer time is to be excluded.
+
+  Supply `:validate` with a one-argument function to check one completed result
+  before warmup, outside all timers. Raise from that function to reject a case.
+
+  Options are `:compiler` (defaults to `Nx.Defn.Evaluator`), `:compiler_options`,
+  `:warmup` (3), `:iterations` (10), and `:inspect` (true). With a recent EXLA,
+  inspection separately compiles the same function to obtain executable memory
+  and cost estimates. That extra compilation is outside the reported timers.
+  These estimates are not allocator reservations or measured peak GPU memory.
+  Older EXLA versions return `nil` inspection fields.
+  """
+  def measure(fun, args, opts \\ []) do
+    warmup = Keyword.get(opts, :warmup, 3)
+    iterations = Keyword.get(opts, :iterations, 10)
+    validate_counts!(warmup, iterations)
+    compiler = Keyword.get(opts, :compiler) || Nx.Defn.Evaluator
+    compiler_opts = Keyword.get(opts, :compiler_options, [])
+    compile_opts = Keyword.merge(compiler_opts, compiler: compiler, cache: false)
+
+    {compile_us, compiled} = :timer.tc(fn -> Nx.Defn.compile(fun, args, compile_opts) end)
+    Enum.each(args, &synchronize/1)
+
+    if validate = opts[:validate], do: validate.(synchronize(apply(compiled, args)))
+
+    for _ <- List.duplicate(:warmup, warmup), do: synchronize(apply(compiled, args))
+
+    times =
+      for _ <- 1..iterations do
+        {us, _} = :timer.tc(fn -> synchronize(apply(compiled, args)) end)
+        us / 1_000.0
+      end
+      |> Enum.sort()
+
+    mean = Enum.sum(times) / iterations
+    variance = Enum.sum(Enum.map(times, &((&1 - mean) * (&1 - mean)))) / iterations
+
+    inspection =
+      if compiler == EXLA and Keyword.get(opts, :inspect, true) and
+           Code.ensure_loaded?(EXLA) and function_exported?(EXLA, :to_executable, 3) do
+        executable =
+          apply(EXLA, :to_executable, [fun, args, Keyword.put(compiler_opts, :cache, false)])
+
+        %{
+          compiled_memory: apply(EXLA.Executable, :memory_stats, [executable]),
+          cost_analysis: apply(EXLA.Executable, :cost_analysis, [executable])
+        }
+      else
+        %{compiled_memory: nil, cost_analysis: nil}
+      end
+
+    Map.merge(inspection, %{
+      compile_time_ms: compile_us / 1_000.0,
+      p50_ms: percentile(times, 0.5),
+      p95_ms: percentile(times, 0.95),
+      mean_ms: mean,
+      min_ms: hd(times),
+      max_ms: List.last(times),
+      std_ms: :math.sqrt(variance),
+      samples_ms: times,
+      iterations: iterations,
+      compiler: compiler,
+      synchronization: :one_element_per_output
+    })
+  end
+
+  @doc "Wait for every tensor in a container without copying full device outputs."
+  def synchronize(container) do
+    Nx.Defn.Composite.traverse(container, fn tensor ->
+      Nx.to_binary(tensor, limit: 1)
+      tensor
+    end)
+  end
+
+  defp validate_counts!(warmup, iterations) do
+    unless is_integer(warmup) and warmup >= 0 and is_integer(iterations) and iterations > 0,
+      do: raise(ArgumentError, "warmup must be nonnegative and iterations must be positive")
+  end
 
   @telemetry_handler_id "edifice-profile"
 
@@ -100,16 +185,25 @@ defmodule Edifice.Profile do
     - `:batch_size` - Batch size (default: 1)
     - `:warmup` - Number of warmup iterations (default: 2)
     - `:iterations` - Number of timed iterations (default: 10)
-    - `:compiler` - Compiler module (default: nil for BinaryBackend)
+    - `:compiler` - Compiler module (default: evaluator for forward modes; eager for step)
+    - `:compiler_options` - Compiler options, such as `client: :cuda`
+    - `:inspect` - Collect executable memory/cost estimates where supported (default: true)
 
   ## Modes
+
+  `mode: :forward_backward` measures the backbone and gradients of a synthetic
+  weighted output loss. It excludes policy heads, data loading and optimizer work.
+  Forward modes pass architecture options through to the builder and separate
+  compilation from synchronized warm execution. `p50_ms` and `p95_ms` describe
+  completed calls, including small output reads.
 
   With `mode: :step` (architectures implementing `Edifice.Stateful` only),
   profiles per-frame `step/3` latency instead of full-sequence forwards:
   batch defaults to 1, and the result reports `init_ms`, `p50_step_ms`,
-  `p95_step_ms`, `mean_step_ms`, `max_step_ms`, and `state_bytes` (the
+  `p95_step_ms`, `mean_step_ms`, `max_step_ms`, `compile_time_ms`, and `state_bytes` (the
   recurrent state's memory footprint — what a netplay rollback snapshot
-  costs). Any architecture build option (e.g. `:state_size`, `:num_layers`)
+  costs). `init_ms` measures state initialization; `compile_time_ms` separately
+  measures step compilation (zero for eager execution). Any architecture build option (e.g. `:state_size`, `:num_layers`)
   passes through. This is the harness for picking a 60 FPS bot backbone:
   the budget is 16.67 ms/frame.
 
@@ -130,89 +224,67 @@ defmodule Edifice.Profile do
     case Keyword.get(opts, :mode, :forward) do
       :step -> run_step(arch, opts)
       :forward -> run_forward(arch, opts)
-      other -> raise ArgumentError, "unknown profile mode #{inspect(other)} (:forward | :step)"
+      :forward_backward -> run_forward(arch, opts)
+      other -> raise ArgumentError, "unknown profile mode #{inspect(other)}"
     end
   end
 
   defp run_forward(arch, opts) do
-    embed_dim = Keyword.get(opts, :embed_dim, 64)
-    hidden_size = Keyword.get(opts, :hidden_size, 64)
-    seq_len = Keyword.get(opts, :seq_len, 32)
     batch_size = Keyword.get(opts, :batch_size, 1)
-    warmup = Keyword.get(opts, :warmup, 2)
-    iterations = Keyword.get(opts, :iterations, 10)
-    compiler = Keyword.get(opts, :compiler, nil)
+    seq_len = Keyword.get(opts, :seq_len, 32)
 
-    model =
-      Edifice.build(arch,
-        embed_dim: embed_dim,
-        hidden_size: hidden_size,
-        seq_len: seq_len
-      )
+    build_opts =
+      opts
+      |> Keyword.drop([
+        :mode,
+        :warmup,
+        :iterations,
+        :batch_size,
+        :compiler,
+        :compiler_options,
+        :inspect,
+        :validate,
+        :archs
+      ])
+      |> Keyword.put_new(:embed_dim, 64)
+      |> Keyword.put_new(:hidden_size, 64)
+      |> Keyword.put_new(:seq_len, seq_len)
 
-    template = %{
-      "state_sequence" => Nx.template({batch_size, seq_len, embed_dim}, :f32)
-    }
-
-    build_opts = if compiler, do: [compiler: compiler], else: []
-
-    # Measure compilation
-    {compile_us, {init_fn, predict_fn}} = :timer.tc(fn -> Axon.build(model, build_opts) end)
-    compile_ms = compile_us / 1_000.0
-
-    # Initialize params
+    embed_dim = Keyword.fetch!(build_opts, :embed_dim)
+    model = Edifice.build(arch, build_opts)
+    {init_fn, predict_fn} = Axon.build(model)
+    template = %{"state_sequence" => Nx.template({batch_size, seq_len, embed_dim}, :f32)}
     params = init_fn.(template, Axon.ModelState.empty())
+    {input, _key} = Nx.Random.uniform(Nx.Random.key(42), shape: {batch_size, seq_len, embed_dim})
+    inputs = %{"state_sequence" => input}
 
-    param_count = count_params(params)
+    fun =
+      if Keyword.get(opts, :mode) == :forward_backward do
+        fn params, inputs ->
+          Nx.Defn.value_and_grad(params, fn params ->
+            output = predict_fn.(params, inputs)
+            # A nonconstant objective even when the backbone ends in normalization.
+            Nx.mean(Nx.multiply(output, Nx.sin(Nx.iota(Nx.shape(output), type: :f32))))
+          end)
+        end
+      else
+        predict_fn
+      end
 
-    # Create input
-    {input, _key} =
-      Nx.Random.uniform(Nx.Random.key(42), shape: {batch_size, seq_len, embed_dim})
+    measured = measure(fun, [params, inputs], Keyword.put_new(opts, :warmup, 2))
+    output = predict_fn.(params, inputs)
 
-    input_map = %{"state_sequence" => input}
-
-    # Warmup
-    for _ <- 1..warmup do
-      predict_fn.(params, input_map)
-    end
-
-    # Timed iterations
-    times_ms =
-      Enum.map(1..iterations, fn _ ->
-        {usec, _} = :timer.tc(fn -> predict_fn.(params, input_map) end)
-        usec / 1_000.0
-      end)
-
-    output = predict_fn.(params, input_map)
-
-    mean = Enum.sum(times_ms) / length(times_ms)
-    min_t = Enum.min(times_ms)
-    max_t = Enum.max(times_ms)
-
-    variance =
-      times_ms
-      |> Enum.map(fn t -> (t - mean) * (t - mean) end)
-      |> Enum.sum()
-      |> Kernel./(length(times_ms))
-
-    std = :math.sqrt(variance)
-
-    %{
+    Map.merge(measured, %{
       arch: arch,
-      compile_time_ms: Float.round(compile_ms, 2),
-      mean_inference_ms: Float.round(mean, 3),
-      min_inference_ms: Float.round(min_t, 3),
-      max_inference_ms: Float.round(max_t, 3),
-      std_inference_ms: Float.round(std, 3),
-      param_count: param_count,
+      mode: Keyword.get(opts, :mode, :forward),
+      mean_inference_ms: measured.mean_ms,
+      min_inference_ms: measured.min_ms,
+      max_inference_ms: measured.max_ms,
+      std_inference_ms: measured.std_ms,
+      param_count: count_params(params),
       output_shape: Nx.shape(output),
-      config: %{
-        embed_dim: embed_dim,
-        hidden_size: hidden_size,
-        seq_len: seq_len,
-        batch_size: batch_size
-      }
-    }
+      config: Map.new(Keyword.put(build_opts, :batch_size, batch_size))
+    })
   end
 
   # Per-frame step latency profiling (Edifice.Stateful architectures)
@@ -231,12 +303,22 @@ defmodule Edifice.Profile do
     batch_size = Keyword.get(opts, :batch_size, 1)
     warmup = Keyword.get(opts, :warmup, 10)
     iterations = Keyword.get(opts, :iterations, 200)
+    validate_counts!(warmup, iterations)
     compiler = Keyword.get(opts, :compiler)
-    step_opts = if compiler, do: [compiler: compiler], else: []
 
     build_opts =
       opts
-      |> Keyword.drop([:mode, :warmup, :iterations, :batch_size, :compiler, :archs, :seq_len])
+      |> Keyword.drop([
+        :mode,
+        :warmup,
+        :iterations,
+        :batch_size,
+        :compiler,
+        :compiler_options,
+        :inspect,
+        :archs,
+        :seq_len
+      ])
       |> Keyword.put_new(:embed_dim, 64)
       |> Keyword.put_new(:hidden_size, 64)
       |> then(fn o ->
@@ -253,11 +335,10 @@ defmodule Edifice.Profile do
     params = init_fn.(template, Axon.ModelState.empty())
     param_count = count_params(params)
 
-    # init_state also warms the JIT when a compiler is given, so init_ms
-    # includes compilation — that's the honest number for a frame loop
     {init_us, state} =
       :timer.tc(fn ->
-        Edifice.init_state(arch, params, build_opts ++ [batch_size: batch_size] ++ step_opts)
+        Edifice.init_state(arch, params, build_opts ++ [batch_size: batch_size])
+        |> synchronize()
       end)
 
     state_bytes = state_byte_size(state)
@@ -285,16 +366,34 @@ defmodule Edifice.Profile do
 
     {warmup_frames, timed_frames} = Enum.split(frames, warmup)
 
+    module = Edifice.module_for(arch)
+    fun = &module.step/3
+
+    {compile_us, step} =
+      if compiler do
+        compile_opts =
+          Keyword.merge(Keyword.get(opts, :compiler_options, []),
+            compiler: compiler,
+            cache: false
+          )
+
+        :timer.tc(fn -> Nx.Defn.compile(fun, [params, state, hd(frames)], compile_opts) end)
+      else
+        {0, fun}
+      end
+
+    synchronize({params, state, hd(frames)})
+
     state =
       Enum.reduce(warmup_frames, state, fn frame, s ->
-        {_out, s2} = Edifice.step(arch, params, s, frame, step_opts)
+        {_out, s2} = synchronize(step.(params, s, frame))
         s2
       end)
 
     {_state, times_rev} =
       Enum.reduce(timed_frames, {state, []}, fn frame, {s, acc} ->
         {us, {_out, s2}} =
-          :timer.tc(fn -> Edifice.step(arch, params, s, frame, step_opts) end)
+          :timer.tc(fn -> synchronize(step.(params, s, frame)) end)
 
         {s2, [us / 1_000.0 | acc]}
       end)
@@ -306,11 +405,13 @@ defmodule Edifice.Profile do
       arch: arch,
       mode: :step,
       init_ms: Float.round(init_us / 1_000.0, 3),
+      compile_time_ms: compile_us / 1_000.0,
       p50_step_ms: Float.round(percentile(times, 0.5), 3),
       p95_step_ms: Float.round(percentile(times, 0.95), 3),
       mean_step_ms: Float.round(mean, 3),
       max_step_ms: Float.round(List.last(times), 3),
       state_bytes: state_bytes,
+      synchronization: :one_element_per_output,
       param_count: param_count,
       backend: inspect(Nx.default_backend() |> elem(0)),
       config: %{
@@ -422,7 +523,7 @@ defmodule Edifice.Profile do
     IO.puts("")
 
     IO.puts(
-      "Backend: #{backend} — CPU-only numbers; re-measure on idle GPU with: " <>
+      "Backend: #{backend} — timings include output synchronization; re-measure on idle GPU with: " <>
         "EXLA_TARGET=cuda mix run bench/step_latency.exs"
     )
   end

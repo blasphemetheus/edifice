@@ -1,0 +1,8 @@
+{
+  "embed_size": 264,
+  "hidden_size": 512,
+  "num_layers": 2,
+  "state_size": 16,
+  "window_size": 80,
+  "batch_size": 128
+}

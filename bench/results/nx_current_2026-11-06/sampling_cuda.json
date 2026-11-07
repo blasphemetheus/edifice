@@ -1,0 +1,78 @@
+{
+  "client": "cuda",
+  "results": [
+    {
+      "shape": [
+        1,
+        8
+      ],
+      "implementation": "reference",
+      "median_us": 110,
+      "p95_us": 174
+    },
+    {
+      "shape": [
+        1,
+        8
+      ],
+      "implementation": "unrolled",
+      "median_us": 104,
+      "p95_us": 181
+    },
+    {
+      "shape": [
+        1,
+        17
+      ],
+      "implementation": "reference",
+      "median_us": 100,
+      "p95_us": 136
+    },
+    {
+      "shape": [
+        1,
+        17
+      ],
+      "implementation": "unrolled",
+      "median_us": 105,
+      "p95_us": 168
+    },
+    {
+      "shape": [
+        8,
+        17
+      ],
+      "implementation": "reference",
+      "median_us": 98,
+      "p95_us": 174
+    },
+    {
+      "shape": [
+        8,
+        17
+      ],
+      "implementation": "unrolled",
+      "median_us": 78,
+      "p95_us": 146
+    },
+    {
+      "shape": [
+        128,
+        17
+      ],
+      "implementation": "reference",
+      "median_us": 113,
+      "p95_us": 186
+    },
+    {
+      "shape": [
+        128,
+        17
+      ],
+      "implementation": "unrolled",
+      "median_us": 117,
+      "p95_us": 186
+    }
+  ],
+  "exact_reference_parity": true
+}
